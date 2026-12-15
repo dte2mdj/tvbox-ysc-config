@@ -37,8 +37,12 @@ OUTPUT_DIR = os.path.join(ROOT, "output")
 
 DEFAULT_REPO = "YOUR_USERNAME/tvbox-ysc-config"  # 本地运行时的占位仓库名，GitHub Actions 会自动覆盖
 
-# 注意：部分接口的反爬会针对"完整 Chrome UA"下发挑战页，反而用简洁 UA 能正常返回 JSON
-USER_AGENT = "Mozilla/5.0"
+# 注意：部分接口的反爬会针对"完整 Chrome UA"下发挑战页，简洁 UA 才能拿到 JSON。
+# 饭太硬等图片封装接口只在 okhttp UA 下返回加密包，浏览器 UA 会拿到首页或跳转。
+USER_AGENTS = (
+    "Mozilla/5.0",
+    "okhttp/3.12.0",
+)
 
 TIMEOUT = 15  # 单个地址超时（秒）
 MAX_RETRIES = 2  # 单个地址最大尝试次数（仅对超时/连接类瞬态错误重试）
@@ -53,28 +57,67 @@ MULTI_KEYS = ("urls", "订阅")
 
 
 def _strip_js_comments(text: str) -> str:
-    """剔除 JSON 中内嵌的 // 行注释（部分接口会在字段后追加免责注释）。"""
-    lines = text.split("\n")
-    cleaned = [ln for ln in lines if not ln.lstrip().startswith("//")]
-    return "\n".join(cleaned)
+    """剔除 JSON 里的 // 与 /* */ 注释，保留字符串中的内容。
+
+    饭太硬等接口经常在字段行尾追加免责注释，只删整行注释会让 json.loads 失败。
+    """
+    out = []
+    i = 0
+    n = len(text)
+    in_str = False
+    esc = False
+    quote = ""
+    while i < n:
+        c = text[i]
+        if in_str:
+            out.append(c)
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == quote:
+                in_str = False
+            i += 1
+            continue
+        if c in ('"', "'"):
+            in_str = True
+            quote = c
+            out.append(c)
+            i += 1
+            continue
+        if c == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] not in "\r\n":
+                i += 1
+            continue
+        if c == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i = min(i + 2, n)
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
 
 
 def parse_json_lenient(text: str):
-    """宽容解析：去 BOM/空白、剔 // 注释后优先整体 json.loads；
+    """宽容解析：去 BOM/空白、剔注释、跳过 JSON 前的杂讯后解析。
     若接口返回了拼接的多段 JSON，取第一段有效对象。"""
     text = text.lstrip("\ufeff").strip()
-    text = _strip_js_comments(text)
+    text = _strip_js_comments(text).strip()
+    for i, ch in enumerate(text):
+        if ch in "{[":
+            text = text[i:]
+            break
     try:
         # strict=False 允许字符串中出现未转义的控制字符（部分接口的 JSON 不规范）
         return json.loads(text, strict=False)
     except json.JSONDecodeError:
         # 兼容"返回了多个 JSON 拼接在一起"的接口
         decoder = json.JSONDecoder(strict=False)
-        try:
-            obj, _ = decoder.raw_decode(text)
-            return obj
-        except Exception:
-            raise
+        obj, _ = decoder.raw_decode(text)
+        return obj
 
 
 def idn_encode(url: str) -> str:
@@ -123,84 +166,148 @@ def _should_retry(err: Exception, resp_text_len: int = -1) -> bool:
         return True  # 没有拿到任何内容
     return False
 
-def _try_decode_image_payload(raw_bytes: bytes):
-    """
-    尝试从图片伪装格式中提取 JSON 配置。
-    原理：图片二进制数据末尾追加了 Base64 数据，用 '**' 标记分隔。
-    """
-    try:
-        text = raw_bytes.decode("latin-1")
-    except Exception:
+def _as_config(raw: bytes):
+    """gzip 或明文 JSON 都收成配置 dict。前面可以有少量杂字节。"""
+    if not raw:
         return None
-
-    last_marker = text.rfind("**")
-    if last_marker == -1:
-        return None
-
-    payload = text[last_marker + 2:].strip()
-    payload = re.sub(r"\s+", "", payload)
-    if not payload:
-        return None
-
-    try:
-        decoded_bytes = base64.b64decode(payload, validate=True)
-    except Exception:
-        return None
-
-    json_bytes = decoded_bytes
-    if decoded_bytes[:2] == b"\x1f\x8b":
+    if raw[:2] == b"\x1f\x8b":
         try:
-            json_bytes = gzip.decompress(decoded_bytes)
+            raw = gzip.decompress(raw)
         except Exception:
             pass
-
+    start = min(
+        (i for i in (raw.find(b"{"), raw.find(b"[")) if i != -1),
+        default=-1,
+    )
+    if start == -1:
+        return None
     try:
-        return json.loads(json_bytes.decode("utf-8"), strict=False)
+        data = parse_json_lenient(raw[start:].decode("utf-8", "replace"))
     except Exception:
         return None
+    return data if is_valid_tvbox_config(data) else None
+
+
+def _decode_config_blob(blob: bytes):
+    """把一段字节解成配置对象。
+
+    饭太硬这条是：JPEG 结束符之后放「任意前缀 + ** + Base64」。
+    前缀里可以出现 Base64 字符，所以先按 ** 切开，只解后半段。
+    没有 ** 时，再按 4 种对齐尝试，避免前缀把 Base64 错位。
+    """
+    blob = blob.strip().lstrip(b"\r\n\t ")
+    if not blob:
+        return None
+
+    pieces = [blob]
+    sep = blob.find(b"**")
+    if sep != -1 and sep + 2 < len(blob):
+        pieces.insert(0, blob[sep + 2 :])
+
+    for piece in pieces:
+        data = _as_config(piece)
+        if data is not None:
+            return data
+        clean = re.sub(rb"[^A-Za-z0-9+/=]", b"", piece)
+        for skip in range(4):
+            chunk = clean[skip:]
+            if len(chunk) < 16:
+                continue
+            padded = chunk + b"=" * (-len(chunk) % 4)
+            try:
+                decoded = base64.b64decode(padded)
+            except Exception:
+                continue
+            data = _as_config(decoded)
+            if data is not None:
+                return data
+    return None
+
+
+def _try_decode_image_payload(raw_bytes: bytes):
+    """从图片伪装响应里抽出配置。
+
+    实测 http://www.饭太硬.cc/tv（UA 必须是 okhttp）：
+    Content-Type 是 image/x-ms-bmp，正文却是 JPEG。
+    FFD9 之后是「8 字节左右的前缀 + ** + Base64(JSON)」。
+    """
+    if not raw_bytes:
+        return None
+    candidates = []
+    if raw_bytes[:2] == b"\xff\xd8":
+        pos = raw_bytes.rfind(b"\xff\xd9")
+        if pos != -1 and pos + 2 < len(raw_bytes):
+            candidates.append(raw_bytes[pos + 2 :])
+    marker = raw_bytes.find(b"**")
+    if marker != -1 and marker + 2 < len(raw_bytes):
+        candidates.append(raw_bytes[marker + 2 :])
+    candidates.append(raw_bytes)
+    seen = set()
+    for blob in candidates:
+        key = blob[:48]
+        if key in seen:
+            continue
+        seen.add(key)
+        data = _decode_config_blob(blob)
+        if data is not None:
+            return data
+    return None
+
+
+def _parse_response_body(content: bytes, text: str):
+    """先按明文 JSON 解析，失败再按图片封装解。"""
+    if text:
+        try:
+            data = parse_json_lenient(text)
+            if is_valid_tvbox_config(data):
+                return data
+        except Exception:
+            pass
+    data = _try_decode_image_payload(content)
+    if data and is_valid_tvbox_config(data):
+        return data
+    return None
+
 
 def fetch_config(url: str) -> dict:
     """抓取单个地址并解析为 JSON dict；失败时抛出异常。"""
     target = idn_encode(url)
     last_err = None
-    resp = None
-    for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            resp = requests.get(
-                target,
-                headers={
-                    "User-Agent": USER_AGENT,
-                    "Accept": "application/json,text/plain,*/*",
-                },
-                timeout=TIMEOUT,
-                allow_redirects=True,
-            )
-            resp.raise_for_status()
-
-            # 路径 1：标准 JSON 源
+    for ua in USER_AGENTS:
+        resp = None
+        for attempt in range(1, MAX_RETRIES + 1):
             try:
-                data = parse_json_lenient(resp.text)
-                if is_valid_tvbox_config(data):
+                resp = requests.get(
+                    target,
+                    headers={
+                        "User-Agent": ua,
+                        "Accept": "*/*",
+                    },
+                    timeout=TIMEOUT,
+                    allow_redirects=True,
+                )
+                resp.raise_for_status()
+                data = _parse_response_body(resp.content, resp.text)
+                if data is not None:
                     return data
-            except Exception:
-                pass
-
-            # 路径 2：图片伪装格式（饭太硬等）
-            data = _try_decode_image_payload(resp.content)
-            if data and is_valid_tvbox_config(data):
-                return data
-
-            raise ValueError("返回内容既不是标准 TVBox JSON，也不是可解码的图片伪装格式")
-
-        except Exception as e:
-            last_err = e
-            text_len = len(resp.text) if resp is not None and resp.text else -1
-            if _should_retry(e, text_len) and attempt < MAX_RETRIES:
-                wait = RETRY_BACKOFF * attempt * 2
-                print(f"  (第 {attempt} 次失败：{e}，{wait}s 后重试)")
-                time.sleep(wait)
-            else:
+                raise ValueError(
+                    "返回内容既不是标准 TVBox JSON，也不是可解码的图片伪装格式"
+                )
+            except Exception as e:
+                last_err = e
+                text_len = len(resp.content) if resp is not None else -1
+                if _should_retry(e, text_len) and attempt < MAX_RETRIES:
+                    wait = RETRY_BACKOFF * attempt * 2
+                    print(f"  (第 {attempt} 次失败：{e}，{wait}s 后重试)")
+                    time.sleep(wait)
+                    continue
                 break
+        # 域名解析 / 连接失败换 UA 也不会好
+        if isinstance(
+            last_err,
+            (requests.exceptions.Timeout, requests.exceptions.ConnectionError),
+        ):
+            break
     raise last_err
 
 
