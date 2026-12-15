@@ -27,6 +27,10 @@ import urllib.parse
 
 import requests
 
+import base64
+import gzip
+import re
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_FILE = os.path.join(ROOT, "config", "sources.json")
 OUTPUT_DIR = os.path.join(ROOT, "output")
@@ -119,11 +123,47 @@ def _should_retry(err: Exception, resp_text_len: int = -1) -> bool:
         return True  # 没有拿到任何内容
     return False
 
+def _try_decode_image_payload(raw_bytes: bytes):
+    """
+    尝试从图片伪装格式中提取 JSON 配置。
+    原理：图片二进制数据末尾追加了 Base64 数据，用 '**' 标记分隔。
+    """
+    try:
+        text = raw_bytes.decode("latin-1")
+    except Exception:
+        return None
+
+    last_marker = text.rfind("**")
+    if last_marker == -1:
+        return None
+
+    payload = text[last_marker + 2:].strip()
+    payload = re.sub(r"\s+", "", payload)
+    if not payload:
+        return None
+
+    try:
+        decoded_bytes = base64.b64decode(payload, validate=True)
+    except Exception:
+        return None
+
+    json_bytes = decoded_bytes
+    if decoded_bytes[:2] == b"\x1f\x8b":
+        try:
+            json_bytes = gzip.decompress(decoded_bytes)
+        except Exception:
+            pass
+
+    try:
+        return json.loads(json_bytes.decode("utf-8"), strict=False)
+    except Exception:
+        return None
 
 def fetch_config(url: str) -> dict:
     """抓取单个地址并解析为 JSON dict；失败时抛出异常。"""
     target = idn_encode(url)
     last_err = None
+    resp = None
     for attempt in range(1, MAX_RETRIES + 1):
         try:
             resp = requests.get(
@@ -136,16 +176,28 @@ def fetch_config(url: str) -> dict:
                 allow_redirects=True,
             )
             resp.raise_for_status()
-            data = parse_json_lenient(resp.text)
-            if not is_valid_tvbox_config(data):
-                raise ValueError("返回内容不是 TVBox 配置（缺少 sites/spiders/lives 或 urls 字段）")
-            return data
-        except Exception as e:  # noqa: BLE001
+
+            # 路径 1：标准 JSON 源
+            try:
+                data = parse_json_lenient(resp.text)
+                if is_valid_tvbox_config(data):
+                    return data
+            except Exception:
+                pass
+
+            # 路径 2：图片伪装格式（饭太硬等）
+            data = _try_decode_image_payload(resp.content)
+            if data and is_valid_tvbox_config(data):
+                return data
+
+            raise ValueError("返回内容既不是标准 TVBox JSON，也不是可解码的图片伪装格式")
+
+        except Exception as e:
             last_err = e
-            text_len = len(getattr(resp, "text", "") or "") if "resp" in locals() else -1
+            text_len = len(resp.text) if resp is not None and resp.text else -1
             if _should_retry(e, text_len) and attempt < MAX_RETRIES:
                 wait = RETRY_BACKOFF * attempt * 2
-                print(f"      (第 {attempt} 次失败：{e}，{wait}s 后重试)")
+                print(f"  (第 {attempt} 次失败：{e}，{wait}s 后重试)")
                 time.sleep(wait)
             else:
                 break
