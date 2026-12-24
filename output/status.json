@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-24 16:23:41",
+  "updated_at": "2026-12-25 03:48:33",
   "repo": "dte2mdj/tvbox-ysc-config",
   "sources": [
     {
@@ -13,7 +13,7 @@
       "id": "fantaiying",
       "name": "饭太硬",
       "ok": true,
-      "used_url": "http://www.饭太硬.cc/tv",
+      "used_url": "http://www.饭太硬.net/tv",
       "error": null
     },
     {
